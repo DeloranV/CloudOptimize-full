@@ -1,0 +1,588 @@
+import datetime as dt
+import logging
+from abc import ABC, abstractmethod
+from time import sleep
+from typing import Any
+
+import requests
+
+import models.aws_mappings as aws_mappings
+import models.azure_mappings as azure_mappings
+import models.cloud_service_model as cloud_service_model
+import models.project_enums as project_enums
+
+logger = logging.getLogger(__name__)
+
+EC2_ALL_REGIONS_LIST_URL = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/region_index.json"
+HTTP_TIMEOUT_S = 60
+
+
+def get_azure_oauth_token(tenant: str, client_id: str, client_secret: str) -> str:
+    url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+    resp = requests.post(
+        url,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data={
+            "client_id": client_id,
+            "scope": "https://management.azure.com/.default",
+            "client_secret": client_secret,
+            "grant_type": "client_credentials",
+        },
+        timeout=HTTP_TIMEOUT_S,
+    )
+    resp.raise_for_status()
+    return resp.json()["access_token"]
+
+
+def fetch_api(url: str, headers: dict | None = None) -> dict:
+    resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT_S)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_available_aws_regions() -> list[str]:
+    regions_table = list()
+    regions = fetch_api(EC2_ALL_REGIONS_LIST_URL)
+    for region in regions["regions"].values():
+        if region["regionCode"].count("-") == 2:
+            regions_table.append(region["regionCode"])
+    return regions_table
+
+
+def in_collection(value: str, in_collection: list[str]) -> bool:
+    return value.lower() in [elem.lower() for elem in in_collection]
+
+
+def has_substr(value: str, substr_collection: list[str]) -> bool:
+    for substr in substr_collection:
+        if value.lower().find(substr.lower()) != -1:
+            return True
+    return False
+
+
+def is_current_offer(start_date: dt.datetime, end_date: dt.datetime | None = None) -> bool:
+    start_date_utc = start_date.astimezone(tz=dt.timezone.utc)
+    now_utc = dt.datetime.now(tz=dt.timezone.utc)
+    if not end_date:
+        return start_date_utc < now_utc
+    end_date_utc = end_date.astimezone(tz=dt.timezone.utc)
+    return start_date_utc < now_utc < end_date_utc
+
+
+class CloudServiceParser(ABC):
+    def __init__(self, regions: list[str]):
+        self.regions = regions
+
+    @abstractmethod
+    def parse_vm_data(self) -> list[cloud_service_model.VirtualMachineOffer]:
+        pass
+
+    @abstractmethod
+    def parse_lb_data(self) -> list[cloud_service_model.LoadBalancerOffer]:
+        pass
+
+
+class AwsServiceParser(CloudServiceParser):
+    _unsupported_instance_families = ["Machine Learning ASIC Instances", "FPGA Instances", "Media Accelerator Instances"]
+    _supported_product_families = ["Compute Instance"]
+    _unsupported_tenancies = ["Host"]
+    _supported_preinstalled_sw = ["NA"]
+    _supported_capacity_status = ["Used"]
+    _supported_license_model = ["No License required"]
+    _supported_operating_systems = ["Windows", "Linux"]
+    _unsupported_market_options = ["CapacityBlock"]
+    _unsupported_description_substrings = ["BYOL", "Capacity Block", "Reservation", "Dedicated Host"]
+
+    @staticmethod
+    def _filter_unused_vms(vm_data: dict[str, Any]) -> dict[str, Any]:
+        filtered_vms = {"products": dict(), "terms": {"OnDemand": dict(), "Reserved": dict()}}
+        for sku, vm in vm_data["products"].items():
+            if not vm.get("productFamily"):
+                continue
+            if not in_collection(vm["productFamily"], AwsServiceParser._supported_product_families):
+                continue
+            attributes = vm["attributes"]
+            if not attributes.get("instanceFamily"):
+                continue
+            if in_collection(attributes["instanceFamily"], AwsServiceParser._unsupported_instance_families):
+                continue
+            if in_collection(attributes["tenancy"], AwsServiceParser._unsupported_tenancies):
+                continue
+            if not in_collection(attributes["preInstalledSw"], AwsServiceParser._supported_preinstalled_sw):
+                continue
+            if not in_collection(attributes["capacitystatus"], AwsServiceParser._supported_capacity_status):
+                continue
+            if not in_collection(attributes["licenseModel"], AwsServiceParser._supported_license_model):
+                continue
+            if not in_collection(attributes["operatingSystem"], AwsServiceParser._supported_operating_systems):
+                continue
+            if in_collection(attributes["marketoption"], AwsServiceParser._unsupported_market_options):
+                continue
+            filtered_vms["products"][sku] = vm
+
+            filtered_vms["terms"]["OnDemand"][sku] = dict()
+            for term_code, term in vm_data["terms"]["OnDemand"][sku].items():
+                if len(list(term["priceDimensions"].values())) > 1:
+                    logger.warning("More than one on-demand offer for %s", sku)
+                description = list(term["priceDimensions"].values())[0]["description"]
+                if has_substr(description, AwsServiceParser._unsupported_description_substrings):
+                    continue
+                filtered_vms["terms"]["OnDemand"][sku][term_code] = term
+
+            filtered_vms["terms"]["Reserved"][sku] = dict()
+            for term_code, term in vm_data["terms"]["Reserved"].get(sku, {}).items():
+                description = list(term["priceDimensions"].values())[0]["description"]
+                if has_substr(description, AwsServiceParser._unsupported_description_substrings):
+                    continue
+                filtered_vms["terms"]["Reserved"][sku][term_code] = term
+        return filtered_vms
+
+    _unsupported_lb_usage_types_substrings = ["-TS-"]
+    _supported_lb_usage_types = ["LoadBalancerUsage"]
+    _supported_lb_operations = ["LoadBalancing:Network"]
+
+    @staticmethod
+    def _filter_unused_lbs(lb_data: dict[str, Any]) -> dict[str, Any]:
+        filtered = {"products": dict(), "terms": dict()}
+        for sku, lb in lb_data["products"].items():
+            attributes = lb["attributes"]
+            if has_substr(attributes["usagetype"], AwsServiceParser._unsupported_lb_usage_types_substrings):
+                continue
+            if not in_collection(attributes["operation"], AwsServiceParser._supported_lb_operations):
+                continue
+            if not has_substr(attributes["usagetype"], AwsServiceParser._supported_lb_usage_types):
+                continue
+            filtered["products"][sku] = lb
+        filtered["terms"] = lb_data["terms"]
+        return filtered
+
+    @staticmethod
+    def parse_storage(storage_str: str):
+        if not storage_str or storage_str.startswith("EBS"):
+            return 0.0
+
+        if "x" in storage_str or "X" in storage_str:
+            sep = "x" if "x" in storage_str else "X"
+            storage_split = storage_str.split(sep)
+            count = int(storage_split[0])
+            memory_token = storage_split[1].split()[0]
+            memory = int(memory_token.split("GB")[0]) if "GB" in memory_token else int(memory_token)
+            return count * memory
+        else:
+            return storage_str.split()[0]
+
+    @staticmethod
+    def _convert_vm_to_model(service_data: dict[str, Any]) -> list[cloud_service_model.VirtualMachineOffer]:
+        converted = list()
+        for sku in service_data["products"].values():
+            storage_val = AwsServiceParser.parse_storage(sku["attributes"]["storage"])
+            clock_speed = sku["attributes"].get("clockSpeed")
+            if clock_speed:
+                clock_speed_split = clock_speed.split()
+                if clock_speed_split[0] == "Up":
+                    clock_speed = clock_speed_split[2]
+                else:
+                    clock_speed = clock_speed_split[0]
+            virtual_machine_specs = cloud_service_model.VirtualMachineSpecs(
+                instance_family=aws_mappings.instance_family_mapper[sku["attributes"]["instanceFamily"]],
+                instance_name=sku["attributes"]["instanceType"],
+                tenancy=aws_mappings.tenancy_mapper[sku["attributes"]["tenancy"]],
+                vcpu=int(sku["attributes"]["vcpu"]),
+                memory_gb=float(sku["attributes"]["memory"].split()[0]) if sku["attributes"]["memory"] else 0.0,
+                storage_gb=storage_val,
+                gpu_count=float(sku["attributes"].get("gpu", "0.0")),
+                gpu_memory_gb=(
+                    float(sku["attributes"].get("gpuMemory", "NA").split()[0])
+                    if sku["attributes"].get("gpuMemory", "NA") != "NA"
+                    else 0.0
+                ),
+                cpu_model=sku["attributes"].get("physicalProcessor"),
+                cpu_arch=sku["attributes"].get("processorArchitecture"),
+                cpu_clock_spd=clock_speed,
+                operating_system=aws_mappings.operating_system_mapper[sku["attributes"]["operatingSystem"]],
+            )
+
+            prices_list = list()
+            for onDemandTerm in service_data["terms"]["OnDemand"][sku["sku"]].values():
+                priceDimensionsZeroVal = list(onDemandTerm["priceDimensions"].values())[0]
+                offer_term = cloud_service_model.OfferTerm(
+                    provider_offer_code=onDemandTerm["offerTermCode"],
+                    purchase_option=project_enums.PurchaseOptionEnum.ON_DEMAND,
+                    hourly_rate=list(priceDimensionsZeroVal["pricePerUnit"].values())[0],
+                )
+                prices_list.append(offer_term)
+
+            for reservedTerm in service_data["terms"]["Reserved"].get(sku["sku"], {}).values():
+                hourly_rate = 0
+                term_attributes = reservedTerm["termAttributes"]
+                if term_attributes["OfferingClass"] != "standard":
+                    continue
+                if term_attributes["PurchaseOption"] == "All Upfront":
+                    for priceDimension in reservedTerm["priceDimensions"].values():
+                        if priceDimension["description"] == "Upfront Fee":
+                            if term_attributes["LeaseContractLength"].find("1") != -1:
+                                hourly_rate = float(priceDimension["pricePerUnit"]["USD"]) / 8760
+                            elif term_attributes["LeaseContractLength"].find("3") != -1:
+                                hourly_rate = float(priceDimension["pricePerUnit"]["USD"]) / 26280
+                elif term_attributes["PurchaseOption"] == "Partial Upfront":
+                    for priceDimension in reservedTerm["priceDimensions"].values():
+                        if priceDimension["description"] == "Upfront Fee":
+                            if term_attributes["LeaseContractLength"].find("1") != -1:
+                                hourly_rate += float(priceDimension["pricePerUnit"]["USD"]) / 8760
+                            elif term_attributes["LeaseContractLength"].find("3") != -1:
+                                hourly_rate += float(priceDimension["pricePerUnit"]["USD"]) / 26280
+                        elif priceDimension["description"].find("reserved") != -1:
+                            hourly_rate += float(priceDimension["pricePerUnit"]["USD"])
+                else:
+                    for priceDimension in reservedTerm["priceDimensions"].values():
+                        if priceDimension["description"].find("reserved") != -1:
+                            hourly_rate = float(priceDimension["pricePerUnit"]["USD"])
+
+                price = cloud_service_model.OfferTerm(
+                    provider_offer_code=reservedTerm["offerTermCode"],
+                    purchase_option=project_enums.PurchaseOptionEnum.RESERVED,
+                    reserved_term_period=aws_mappings.reserved_term_period_mapper[
+                        term_attributes["LeaseContractLength"]
+                    ],
+                    reserved_upfront_variant=aws_mappings.reserved_upfront_variant_mapper[
+                        term_attributes["PurchaseOption"]
+                    ],
+                    hourly_rate=round(hourly_rate, 5),
+                )
+                prices_list.append(price)
+
+            virtual_machine_offer = cloud_service_model.VirtualMachineOffer(
+                provider=project_enums.ProviderEnum.AWS,
+                provider_sku=sku["sku"],
+                provider_region=sku["attributes"]["regionCode"],
+                continent=aws_mappings.continent_mapper[sku["attributes"]["regionCode"]],
+                service_type=project_enums.ServiceTypeEnum.VIRTUAL_MACHINE,
+                virtual_machine_specs=virtual_machine_specs,
+                offer_terms=prices_list,
+            )
+            converted.append(virtual_machine_offer)
+        return converted
+
+    @staticmethod
+    def _convert_lb_to_model(service_data: dict[str, Any]) -> list[cloud_service_model.LoadBalancerOffer]:
+        converted = list()
+        for sku, lb in service_data["products"].items():
+            term = list(service_data["terms"]["OnDemand"][sku].values())[0]
+            offer_term = cloud_service_model.OfferTerm(
+                provider_offer_code=term["offerTermCode"],
+                purchase_option=project_enums.PurchaseOptionEnum.ON_DEMAND,
+                hourly_rate=list(term["priceDimensions"].values())[0]["pricePerUnit"]["USD"],
+            )
+
+            load_balancer_offer = cloud_service_model.LoadBalancerOffer(
+                provider=project_enums.ProviderEnum.AWS,
+                provider_sku=sku,
+                provider_region=lb["attributes"]["regionCode"],
+                continent=aws_mappings.continent_mapper[lb["attributes"]["regionCode"]],
+                service_type=project_enums.ServiceTypeEnum.LOAD_BALANCER,
+                load_balancer_name=lb["productFamily"],
+                offer_term=offer_term,
+            )
+            converted.append(load_balancer_offer)
+        return converted
+
+    def parse_vm_data(self) -> list[cloud_service_model.VirtualMachineOffer]:
+        parsed = list()
+        for region in self.regions:
+            logger.info("AWS EC2: fetching %s", region)
+            vm_data = fetch_api(
+                f"https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/{region}/index.json"
+            )
+            filtered = AwsServiceParser._filter_unused_vms(vm_data)
+            converted = AwsServiceParser._convert_vm_to_model(filtered)
+            parsed.extend(converted)
+        return parsed
+
+    def parse_lb_data(self) -> list[cloud_service_model.LoadBalancerOffer]:
+        parsed = list()
+        for region in self.regions:
+            logger.info("AWS ELB: fetching %s", region)
+            lb_data = fetch_api(
+                f"https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSELB/current/{region}/index.json"
+            )
+            filtered = AwsServiceParser._filter_unused_lbs(lb_data)
+            converted = AwsServiceParser._convert_lb_to_model(filtered)
+            parsed.extend(converted)
+        return parsed
+
+
+class AzureServiceParser(CloudServiceParser):
+    def __init__(self, regions: list[str], bearer_token: str, subscription_id: str):
+        super().__init__(regions)
+        self.bearer_token = bearer_token
+        self.subscription_id = subscription_id
+
+    def _fetch_current_sku_api_version(self) -> str | None:
+        version = fetch_api(
+            f"https://management.azure.com/subscriptions/{self.subscription_id}/providers/Microsoft.Compute?api-version=2021-04-01",
+            {"Authorization": f"Bearer {self.bearer_token}"},
+        )
+        for resource in version["resourceTypes"]:
+            if resource["resourceType"] == "virtualMachines":
+                return resource["apiVersions"][0]
+        return None
+
+    def _fetch_paginated_pricing_api(self, region: str) -> list[dict[str, Any]]:
+        url = f"https://prices.azure.com/api/retail/prices?$filter=serviceName eq 'Virtual Machines' and armRegionName eq '{region}'"
+        s = requests.Session()
+        req = s.get(url, timeout=HTTP_TIMEOUT_S)
+        json_pages = list()
+        page_num = 0
+        last_next_page_link = url
+        while True:
+            while req.status_code == 429:
+                retry_time = int(req.headers.get("Retry-After", "60")) + 5
+                logger.warning("Azure pricing 429 Too Many Requests for %s — waiting %ds", region, retry_time)
+                sleep(retry_time)
+                req = s.get(last_next_page_link, timeout=HTTP_TIMEOUT_S)
+            req.raise_for_status()
+            page_num += 1
+            json_resp: dict = req.json()
+            json_pages.append(json_resp)
+            if not json_resp.get("NextPageLink"):
+                break
+            last_next_page_link = json_resp["NextPageLink"]
+            req = s.get(last_next_page_link, timeout=HTTP_TIMEOUT_S)
+        logger.info("Azure pricing: fetched %d pages for %s", page_num, region)
+        return json_pages
+
+    _supported_types = ["Consumption", "Reservation"]
+    _unsupported_sku_name_substrings = ["Spot", "Low Priority", "LowPriority"]
+    _unsupported_arm_sku_name_substrings = ["Promo"]
+    _supported_resource_types = ["virtualMachines"]
+    _unsupported_product_name_substrings = ["Cloud Services"]
+
+    @staticmethod
+    def _filter_unused_vms(vm_data: dict[str, Any], pricing_data: list[dict[str, Any]]):
+        filtered = {"products": dict(), "terms": {"OnDemand": dict(), "Reserved": dict()}}
+        vm_capabilities_dict: dict[str, dict[str, Any]] = dict()
+        for resource in vm_data["value"]:
+            if not in_collection(resource["resourceType"], AzureServiceParser._supported_resource_types):
+                continue
+            vm_capabilities_dict[resource["name"]] = {c["name"]: c["value"] for c in resource["capabilities"]}
+        for page in pricing_data:
+            for item in page["Items"]:
+                if not in_collection(item["type"], AzureServiceParser._supported_types):
+                    continue
+                if has_substr(item["skuName"], AzureServiceParser._unsupported_sku_name_substrings):
+                    continue
+                if has_substr(item["armSkuName"], AzureServiceParser._unsupported_arm_sku_name_substrings):
+                    continue
+                if has_substr(item["productName"], AzureServiceParser._unsupported_product_name_substrings):
+                    continue
+                if not vm_capabilities_dict.get(item["armSkuName"]):
+                    continue
+                if item["retailPrice"] == 0.0:
+                    continue
+                effective_start_date_iso = dt.datetime.fromisoformat(item["effectiveStartDate"])
+                effective_end_date_iso = (
+                    dt.datetime.fromisoformat(item["effectiveEndDate"]) if item.get("effectiveEndDate") else None
+                )
+                if not is_current_offer(effective_start_date_iso, effective_end_date_iso):
+                    continue
+                associated_vm_capabilities = vm_capabilities_dict[item["armSkuName"]]
+                os_type = "Windows" if item["productName"].find("Windows") != -1 else "Linux"
+                vm_custom_id = f"{item['armSkuName']}-{item['armRegionName']}-{os_type}"
+                filtered["products"][vm_custom_id] = {
+                    "vm_custom_id": vm_custom_id,
+                    "armSkuName": item["armSkuName"],
+                    "skuId": item["skuId"],
+                    "skuName": item["skuName"],
+                    "armRegionName": item["armRegionName"],
+                    "vCPUs": associated_vm_capabilities["vCPUs"],
+                    "MemoryGB": associated_vm_capabilities["MemoryGB"],
+                    "GPUs": associated_vm_capabilities.get("GPUs", 0.0),
+                    "CpuArchitectureType": associated_vm_capabilities["CpuArchitectureType"],
+                    "productName": item["productName"],
+                    "MaxResourceVolumeMB": associated_vm_capabilities.get("MaxResourceVolumeMB", "0.0"),
+                    "NvmeDiskSizeInMiB": associated_vm_capabilities.get("NvmeDiskSizeInMiB", "0.0"),
+                }
+                if item["type"].lower() == "consumption":
+                    filtered["terms"]["OnDemand"].setdefault(vm_custom_id, []).append(
+                        {
+                            "skuId": item["skuId"],
+                            "meterId": item["meterId"],
+                            "retailPrice": item["retailPrice"],
+                        }
+                    )
+                elif item["type"].lower() == "reservation":
+                    filtered["terms"]["Reserved"].setdefault(vm_custom_id, []).append(
+                        {
+                            "skuId": item["skuId"],
+                            "meterId": item["meterId"],
+                            "reservationTerm": item["reservationTerm"],
+                            "retailPrice": item["retailPrice"],
+                        }
+                    )
+        return filtered
+
+    @staticmethod
+    def _convert_vm_to_model(service_data: dict[str, Any]) -> list[cloud_service_model.VirtualMachineOffer]:
+        converted = list()
+        for sku in service_data["products"].values():
+            if not azure_mappings.instance_family_mapper_f(sku["armSkuName"]):
+                continue
+            virtual_machine_specs = cloud_service_model.VirtualMachineSpecs(
+                instance_family=azure_mappings.instance_family_mapper_f(sku["armSkuName"]),
+                instance_name=sku["armSkuName"],
+                tenancy=azure_mappings.tenancy_mapper_f(sku["armSkuName"]),
+                vcpu=int(sku["vCPUs"]),
+                memory_gb=float(sku["MemoryGB"]),
+                storage_gb=(float(sku["MaxResourceVolumeMB"]) + float(sku["NvmeDiskSizeInMiB"])) / 1000,
+                gpu_count=float(sku["GPUs"]),
+                cpu_arch=sku["CpuArchitectureType"],
+                operating_system=(
+                    project_enums.OperatingSystemEnum.WINDOWS
+                    if sku["productName"].find("Windows") != -1
+                    else project_enums.OperatingSystemEnum.LINUX
+                ),
+            )
+
+            prices_list = list()
+            for onDemandTerm in service_data["terms"]["OnDemand"].get(sku["vm_custom_id"], []):
+                offer_term = cloud_service_model.OfferTerm(
+                    provider_offer_code=onDemandTerm["meterId"],
+                    purchase_option=project_enums.PurchaseOptionEnum.ON_DEMAND,
+                    hourly_rate=onDemandTerm["retailPrice"],
+                )
+                prices_list.append(offer_term)
+
+            for reservedTerm in service_data["terms"]["Reserved"].get(sku["vm_custom_id"], []):
+                hourly_rate = 0
+                reservation_term = reservedTerm["reservationTerm"]
+                if reservation_term.find("5") != -1:
+                    continue
+                retail_price = reservedTerm["retailPrice"]
+                if reservation_term.find("1") != -1:
+                    hourly_rate = float(retail_price) / 8760
+                elif reservation_term.find("3") != -1:
+                    hourly_rate = float(retail_price) / 26280
+
+                term_period = (
+                    project_enums.ReservedTermPeriodEnum.ONE_YEAR
+                    if reservation_term.find("1") != -1
+                    else project_enums.ReservedTermPeriodEnum.THREE_YEARS
+                )
+                for variant in (
+                    project_enums.ReservedUpfrontVariantEnum.NO_UPFRONT,
+                    project_enums.ReservedUpfrontVariantEnum.ALL_UPFRONT,
+                ):
+                    prices_list.append(
+                        cloud_service_model.OfferTerm(
+                            provider_offer_code=reservedTerm["meterId"],
+                            purchase_option=project_enums.PurchaseOptionEnum.RESERVED,
+                            reserved_term_period=term_period,
+                            reserved_upfront_variant=variant,
+                            hourly_rate=round(hourly_rate, 5),
+                        )
+                    )
+
+            if len(prices_list) == 0:
+                continue
+            virtual_machine_offer = cloud_service_model.VirtualMachineOffer(
+                provider=project_enums.ProviderEnum.Azure,
+                provider_sku=sku["vm_custom_id"],
+                provider_region=sku["armRegionName"],
+                continent=azure_mappings.continent_mapper[sku["armRegionName"].lower()],
+                service_type=project_enums.ServiceTypeEnum.VIRTUAL_MACHINE,
+                virtual_machine_specs=virtual_machine_specs,
+                offer_terms=prices_list,
+            )
+            converted.append(virtual_machine_offer)
+        return converted
+
+    @staticmethod
+    def _filter_unused_lbs(lb_data: dict[str, Any]) -> dict[str, Any]:
+        filtered = {"products": dict(), "terms": {"OnDemand": dict()}}
+        for item in lb_data["Items"]:
+            if item["meterName"].lower() != "global included lb rules and outbound rules":
+                continue
+            new_meter_name = item["meterName"].replace(" ", "")
+            new_product_name = item["productName"].replace(" ", "")
+            vm_custom_id = f"{new_product_name}-{item['armRegionName']}-{new_meter_name}"
+            filtered["products"][vm_custom_id] = {
+                "vm_custom_id": vm_custom_id,
+                "skuId": item["skuId"],
+                "skuName": item["skuName"],
+                "armRegionName": item["armRegionName"],
+                "productName": item["productName"],
+            }
+            filtered["terms"]["OnDemand"][vm_custom_id] = {
+                "skuId": item["skuId"],
+                "meterId": item["meterId"],
+                "retailPrice": item["retailPrice"],
+            }
+        return filtered
+
+    @staticmethod
+    def _convert_lb_to_model(service_data: dict[str, Any]) -> list[cloud_service_model.LoadBalancerOffer]:
+        converted = list()
+        for sku, lb in service_data["products"].items():
+            term = service_data["terms"]["OnDemand"][sku]
+            offer_term = cloud_service_model.OfferTerm(
+                provider_offer_code=term["meterId"],
+                purchase_option=project_enums.PurchaseOptionEnum.ON_DEMAND,
+                hourly_rate=term["retailPrice"],
+            )
+
+            load_balancer_offer = cloud_service_model.LoadBalancerOffer(
+                provider=project_enums.ProviderEnum.Azure,
+                provider_sku=sku,
+                provider_region=lb["armRegionName"],
+                continent=azure_mappings.continent_mapper[lb["armRegionName"]],
+                service_type=project_enums.ServiceTypeEnum.LOAD_BALANCER,
+                load_balancer_name=lb["productName"],
+                offer_term=offer_term,
+            )
+            converted.append(load_balancer_offer)
+        return converted
+
+    def parse_vm_data(self) -> list[cloud_service_model.VirtualMachineOffer]:
+        api_version = self._fetch_current_sku_api_version()
+        parsed = list()
+        for region in self.regions:
+            logger.info("Azure VM: fetching %s", region)
+            vm_data = fetch_api(
+                f"https://management.azure.com/subscriptions/{self.subscription_id}/providers/Microsoft.Compute/skus?api-version={api_version}&$filter=location eq '{region}'",
+                {"Authorization": f"Bearer {self.bearer_token}"},
+            )
+            pricing_data = self._fetch_paginated_pricing_api(region)
+            filtered = AzureServiceParser._filter_unused_vms(vm_data, pricing_data)
+            converted = AzureServiceParser._convert_vm_to_model(filtered)
+            parsed.extend(converted)
+        return parsed
+
+    def parse_lb_data(self) -> list[cloud_service_model.LoadBalancerOffer]:
+        logger.info("Azure LB: fetching load-balancer data")
+        lb_data = fetch_api(
+            "https://prices.azure.com/api/retail/prices?$filter=serviceName eq 'Load Balancer' and armRegionName eq 'Global'"
+        )
+        filtered = AzureServiceParser._filter_unused_lbs(lb_data)
+        return AzureServiceParser._convert_lb_to_model(filtered)
+
+
+def get_available_azure_regions(subscription_id: str, bearer_token: str) -> list[str]:
+    regions_table = list()
+    resp = requests.get(
+        url=f"https://management.azure.com/subscriptions/{subscription_id}/locations?api-version=2022-12-01",
+        headers={"Authorization": f"Bearer {bearer_token}"},
+        timeout=HTTP_TIMEOUT_S,
+    )
+    resp.raise_for_status()
+    json_form = resp.json()
+    for region in json_form["value"]:
+        if (
+            region["metadata"]["regionType"] == "Logical"
+            or region["name"].find("stage") != -1
+            or region["name"].find("euap") != -1
+            or region["name"].find("stg") != -1
+            or region["name"].find("jio") != -1
+        ):
+            continue
+        regions_table.append(region["name"])
+    return regions_table

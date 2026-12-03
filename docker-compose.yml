@@ -1,0 +1,58 @@
+services:
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      MONGO_URI: "mongodb://mongodb:27017"
+      MONGODB_URI: "mongodb://mongodb:27017"
+      MONGO_DB: "${MONGO_DB:-cloud_optimizer}"
+
+  synchronizer:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.sync
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      MONGO_URI: "mongodb://mongodb:27017"
+      MONGO_DB: "cloud_optimizer"
+      TZ: "Europe/Warsaw"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "4173:4173"
+    environment:
+      BACKEND_URL: "http://backend:8000"
+
+volumes:
+  mongo_data:
